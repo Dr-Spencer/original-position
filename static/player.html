@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Original Position</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;700&family=Young+Serif&display=swap">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="phone">
+<main><header><span id="who">Original Position</span><span id="clock" role="timer"></span></header><section id="main"></section></main>
+<div id="oops" role="alert"></div>
+<div id="net">Connection lost. Reconnecting…</div>
+<script src="/common.js"></script>
+<script>
+let S = null, me = null, layout = '', stance = 'thought', draft = '', oopsTimer;
+function oops(m) { $('oops').textContent = m; clearTimeout(oopsTimer); oopsTimer = setTimeout(() => $('oops').textContent = '', 4500); }
+const act = (type, more) => post('/api/act', { room: me.room, step: S.step, type, ...more }, me.token).then(() => true, e => (oops(e.message), false));
+function screen(key, html) { if (layout === key) return; layout = key; drawn.clear(); $('main').innerHTML = html; scrollTo(0, 0); }
+const choice = (type, value, label, on) => `<button class="choice" data-type="${type}" data-value="${value}" aria-pressed="${on}">${label}</button>`;
+const yesNo = (a, y, n) => `<div class="two">${choice('vote', 'true', y, a === true)}${choice('vote', 'false', n, a === false)}</div><small>${a == null ? (S.phase === 'ratify' ? 'Only the totals will be shown.' : 'Your vote is hidden until the veil lifts.') : 'Your vote is in. You can change it until voting closes.'}</small>`;
+
+function joinForm(msg) {
+  document.body.classList.remove('lifted'); clock = null; $('who').textContent = 'Original Position';
+  const code = location.hash.slice(1).toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
+  screen('join' + Date.now(), `<div class="bleed">${veilScene(5)}</div><h1>Join the game</h1>${msg ? `<p>${esc(msg)}</p>` : ''}
+    <form id="f"><label>Code on the shared screen<input type="text" id="code" maxlength="4" autocomplete="off" autocapitalize="characters" value="${code}" required></label>
+    <label>Your name<input type="text" id="name" maxlength="18" autocomplete="off" value="${esc(store.get('op-name') || '')}" required></label><button>Join</button></form>
+    <small>At the end of the game, the shared screen shows your name with your comments and how you voted.</small>`);
+  $(code ? 'name' : 'code').focus();
+  $('f').onsubmit = async e => {
+    e.preventDefault();
+    try {
+      const name = $('name').value.trim();
+      me = await post('/api/join', { room: $('code').value, name });
+      store.set('op-name', name); store.set('op-me', JSON.stringify(me)); location.hash = me.room; begin();
+    } catch (x) { oops(x.message); }
+  };
+}
+const begin = () => follow(me.room, me.token, render, m => { store.drop('op-me'); joinForm(m); });
+
+const draw = {
+  lobby() { screen('lobby', '<h1>You are in</h1><p>Watch the shared screen. The game starts when everyone has joined.</p><p>Later you will type comments and vote here.</p>'); },
+  veil(d) {
+    screen('veil', `<h1>You do not know who you are</h1><p>Forget your real life. You already have a place in this society, but it is hidden from you. You do not know:</p>
+      <ul class="unknowns">${d.unknowns.map(u => `<li>${esc(u)}</li>`).join('')}</ul><p>Any of these could be you. Choose rules you could accept in every case.</p><div id="ack" class="stack"></div>`);
+    put('ack', d.me.answer ? '<h2>Good. Look at the shared screen.</h2>' : '<button data-type="ack">I do not know who I am</button>');
+  },
+  discuss(d) {
+    screen('talk' + d.step, `<h2>${esc(d.rule.title)}</h2><p>${esc(d.rule.text)}</p>${sayForm('What do you think? You could be anyone.')}<ul class="stack" id="mine"></ul>`);
+    wireSay();
+    put('mine', d.me.comments.slice().reverse().map(c => `<li>${esc(c.text)}<br><small>${STANCE[c.stance]}, posted</small></li>`).join(''));
+  },
+  vote(d) {
+    // Anything half-typed when the vote opens comes along as a draft; it is never posted without a tap.
+    screen('vote' + d.step, `<h2>${esc(d.rule.title)}</h2><p>${esc(d.rule.text)}</p><p><b>Adopt this rule, not knowing who you are?</b></p><div class="stack" id="v"></div>${draft ? sayForm('You were still typing. Post it?') : ''}`);
+    wireSay();
+    put('v', yesNo(d.me.answer, 'Adopt', 'Reject'));
+  },
+  result(d) { screen('res' + d.step, `<h2>${esc(d.rule.title)}</h2><h1 class="${d.rule.adopted ? 'yes' : 'no'}">${d.rule.adopted ? 'Adopted' : 'Rejected'}</h1><p>The next step is on the shared screen.</p>`); },
+  ratify(d) {
+    const on = d.contract.filter(r => r.adopted);
+    screen('rat' + d.step, `<h1>Your social contract</h1><p>Confirm the whole set? You could turn out to be anyone.</p><div class="stack" id="v"></div>
+      <div class="rules">${on.map(r => `<div><h3>${esc(r.title)}</h3><p>${esc(r.text)}</p></div>`).join('') || '<p>No rules were adopted.</p>'}</div>`);
+    put('v', yesNo(d.me.answer, 'Confirm', 'Do not confirm'));
+  },
+  ratified(d) { screen('rd' + d.step, d.agreed ? '<h1>The contract is confirmed</h1><p>Look up. You are about to find out who you are.</p>' : '<h1>Not confirmed</h1><p>If the group carries on, you will be able to choose one rule to vote on again.</p>'); },
+  reopen(d) {
+    screen('re' + d.step, '<h2>Vote again on one rule?</h2><p>You can choose one, or none.</p><div class="stack" id="picks"></div>');
+    put('picks', choice('pick', -1, 'Leave the rules as they are', d.me.answer === -1) + d.contract.map(r => choice('pick', r.i, `${esc(r.title)}<small>${r.adopted ? 'Adopted' : 'Rejected'}</small>`, d.me.answer === r.i)).join(''));
+  },
+  reveal(d) {
+    if (!d.card) return screen('wait', '<h1>The veil lifts</h1><p>Watch the shared screen. Your turn is coming.</p>');
+    screen('card', cardHtml(d.card));
+  },
+  finale(d) {
+    screen('fin', `<h2>Now that you know, would you still sign the contract?</h2><div class="stack" id="v"></div>${cardHtml(d.card)}`);
+    put('v', `<div class="two">${choice('vote', 'true', 'Yes', d.me.answer === true)}${choice('vote', 'false', 'No', d.me.answer === false)}</div>`);
+  },
+};
+const cardHtml = c => `<p><b>You are</b></p><h1>${esc(c.title)}</h1><p>${esc(c.story)} ${esc(c.values)}</p><p><b>Age ${c.age}. ${place(c.income)}.</b></p><h3>Under your final rules</h3>${effectsList(c.effects, 20)}`;
+const sayForm = label => `<form id="say"><label for="text">${label}</label><div class="stances" id="st"></div><textarea id="text" maxlength="240">${esc(draft)}</textarea><button>Post to the shared screen</button></form>`;
+function wireSay() {
+  if (!$('say') || $('say').onsubmit) return;
+  stances();
+  $('say').onsubmit = async e => {
+    e.preventDefault();
+    const b = $('say').lastElementChild, t = $('text').value;
+    b.disabled = true;
+    if (await act('comment', { text: t, stance }) && $('text')) {
+      stance = 'thought';
+      if (S.phase === 'vote') $('say').remove(); else { $('text').value = ''; stances(); }
+    }
+    b.disabled = false;
+  };
+}
+function stances() { if ($('st')) $('st').innerHTML = Object.entries(STANCE).map(([k, l]) => `<button type="button" class="choice" data-stance="${k}" aria-pressed="${k === stance}">${l}</button>`).join(''); }
+
+function render(d) {
+  if (!S || S.step !== d.step) {
+    draft = S && S.phase === 'discuss' && d.phase === 'vote' && $('text') ? $('text').value.trim() : '';
+    if (!draft) stance = 'thought';
+  }
+  S = d;
+  $('who').textContent = d.me.name;
+  document.body.classList.toggle('lifted', d.phase === 'finale' || (d.phase === 'reveal' && !!d.card));
+  setClock(d);
+  draw[d.phase](d);
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.dataset.stance) { stance = b.dataset.stance; stances(); }
+  else if (b.dataset.type) act(b.dataset.type, b.dataset.value == null ? {} : { value: JSON.parse(b.dataset.value) });
+});
+{
+  try { me = JSON.parse(store.get('op-me')); } catch {}
+  const code = location.hash.slice(1).toUpperCase();
+  if (me && me.token && (!code || code === me.room)) begin(); else joinForm();
+}
+</script>
+</body>
+</html>

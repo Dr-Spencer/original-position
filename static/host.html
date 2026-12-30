@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Original Position: shared screen</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;700&family=Young+Serif&display=swap">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="host">
+<header><div id="top">Original Position</div><div id="clock" role="timer"></div></header>
+<main id="main"></main>
+<footer><div id="tally"></div><div id="controls" style="display:flex;gap:12px;flex-wrap:wrap"></div></footer>
+<div id="oops" role="alert"></div>
+<div id="net">Connection lost. Reconnecting…</div>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js" async></script>
+<script src="/common.js"></script>
+<script>
+let S = null, token = null, layout = '', custom = [];
+const act = (type, more) => post('/api/act', { room: S.room, step: S.step, type, ...more }, token).catch(e => oops(e.message));
+let oopsTimer;
+function oops(m) { $('oops').textContent = m; clearTimeout(oopsTimer); oopsTimer = setTimeout(() => $('oops').textContent = '', 5000); }
+// Builds a screen once per phase; the regions inside it are then updated on their own.
+function screen(key, html) {
+  if (layout === key) return;
+  layout = key; drawn.clear(); $('main').innerHTML = html; $('main').scrollTop = 0;
+}
+const btn = (type, label, quiet) => `<button data-act="${type}" class="${quiet ? 'quiet' : ''}">${label}</button>`;
+const timerBtns = d => d.left == null ? '' : btn('pause', d.paused ? 'Resume' : 'Pause', 1) + btn('time', 'Add 30 seconds', 1);
+const base = d => /^(localhost|127\.|\[::1\])/.test(location.host) && d.lan ? d.lan : location.origin;
+const bar = (y, n) => y + n ? `<div class="bar">${y ? `<i style="width:${100 * y / (y + n)}%">${y} yes</i>` : ''}${n ? `<i class="n" style="width:${100 * n / (y + n)}%">${n} no</i>` : ''}</div>` : '<p>Nobody voted.</p>';
+
+function welcome(msg) {
+  document.body.classList.remove('lifted');
+  $('top').textContent = 'Original Position'; $('tally').textContent = ''; $('controls').innerHTML = '';
+  screen('welcome', `<div class="start"><h1>Design a society without knowing who you will be</h1><p>${esc(msg || 'Open this page on the screen everyone can see.')}</p><button id="new">Start a new game</button></div>`);
+  $('new').onclick = async () => {
+    try { const g = await post('/api/create', {}); store.set('op-host', JSON.stringify(g)); location.hash = g.room; begin(g); }
+    catch (e) { oops(e.message); }
+  };
+}
+function begin(g) {
+  token = g.token;
+  follow(g.room, token, render, m => { store.drop('op-host'); welcome('That game has ended. You can start another.'); });
+}
+
+function lobby(d) {
+  const url = base(d);
+  screen('lobby', `<div class="bleed" id="scene"></div>
+    <div class="lobby"><div><h1>Design a society without knowing who you will be</h1><p>Everyone needs their own phone or laptop. Keep this screen where the whole group can see it.</p></div>
+    <div class="join"><div><span>Go to <span class="url">${esc(url.replace(/^https?:\/\//, ''))}</span></span><b class="code">${d.room}</b></div><div id="qr"></div></div></div>
+    <ul class="names" id="names"></ul>
+    <details class="setup" id="setup"><summary>Rules and settings</summary>
+      <div class="deck" id="deck">${d.deck.map(r => `<label><input type="checkbox" value="${r.id}" ${r.default ? 'checked' : ''}><span><b>${esc(r.title)}</b><small>${esc(r.text)}</small></span></label>`).join('')}</div>
+      <b>Add your own rule</b>
+      <form class="own" id="own"><input type="text" id="ct" maxlength="60" placeholder="Short name" aria-label="Rule name"><input type="text" id="cx" maxlength="300" placeholder="What the rule says" aria-label="Rule text"><button class="quiet">Add</button></form>
+      <ul class="names" id="customs"></ul>
+      <div class="opts">
+        <label>Discussion per rule<select id="discuss"><option value="45">45 seconds</option><option value="90" selected>90 seconds</option><option value="180">3 minutes</option><option value="300">5 minutes</option><option value="0">No timer</option></select></label>
+        <label>Time to vote on a rule<select id="vote"><option value="20">20 seconds</option><option value="30" selected>30 seconds</option><option value="60">1 minute</option><option value="0">No timer</option></select></label>
+        <label>Final contract vote<select id="ratify"><option value="60">1 minute</option><option value="120" selected>2 minutes</option><option value="300">5 minutes</option><option value="0">No timer</option></select></label>
+        <label>To confirm the contract<select id="pass"><option value="majority">More than half</option><option value="twothirds" selected>Two thirds</option><option value="unanimous">Everyone (as Rawls wanted)</option></select></label>
+        <label>Comments before the reveal<select id="named"><option value="1" selected>Show who wrote them</option><option value="0">Keep them anonymous</option></select></label>
+      </div></details>`);
+  $('deck').onchange = $('setup').onchange = footer;
+  $('own').onsubmit = e => {
+    e.preventDefault();
+    const t = $('ct').value.trim(), x = $('cx').value.trim();
+    if (!t && !x) return;
+    if (custom.length >= 10) return oops('Ten extra rules is the limit.');
+    custom.push({ title: t || x.slice(0, 60), text: t ? x : '' }); $('own').reset(); customs(); footer();
+  };
+  customs();
+  drawQr(url + '/#' + d.room);
+  put('scene', veilScene(d.count));
+  put('names', d.players.length ? d.players.map(p => `<li class="${p.here ? '' : 'away'}">${esc(p.name)}<button class="x" data-kick="${p.pid}" aria-label="Remove ${esc(p.name)}">×</button></li>`).join('') : '<p class="empty" style="padding:0">Waiting for players to join.</p>');
+  footer();
+}
+const customs = () => put('customs', custom.map((c, i) => `<li>${esc(c.title)}<button type="button" class="x" data-uncustom="${i}" aria-label="Remove rule">×</button></li>`).join(''));
+const picked = () => [...document.querySelectorAll('#deck input:checked')].map(i => i.value);
+function footer() {
+  if (!S || S.phase !== 'lobby') return;
+  const n = picked().length + custom.length, per = (+$('discuss').value || 120) + (+$('vote').value || 30) + 15;
+  put('tally', `${S.count} joined. ${n} rule${n === 1 ? '' : 's'}, about ${Math.max(5, Math.round((n * per + 180 + S.count * 40) / 300) * 5)} minutes.`);
+  put('controls', btn('start', 'Lower the veil'));
+}
+function drawQr(text, tries = 0) {
+  if (!$('qr') || $('qr').firstChild) return;
+  if (!window.qrcode) return tries < 20 && setTimeout(drawQr, 400, text, tries + 1);
+  const q = qrcode(0, 'M'); q.addData(text); q.make(); $('qr').innerHTML = q.createSvgTag({ cellSize: 4, margin: 12 });
+}
+
+function contractHtml(d) {
+  const yes = d.contract.filter(r => r.adopted), no = d.contract.filter(r => !r.adopted);
+  return `<div class="contract">${yes.map(r => `<div><h3>${esc(r.title)}</h3><p>${esc(r.text)}</p></div>`).join('') || '<p>No rules were adopted. Confirming this means living in a society with no agreed rules.</p>'}</div>
+    ${d.tensions.map(t => `<p class="tense"><b>${esc(t.a)}</b> and <b>${esc(t.b)}</b> pull against each other. ${esc(t.why)}</p>`).join('')}
+    ${no.length ? `<p class="rejected">Rejected: ${no.map(r => esc(r.title)).join(', ')}</p>` : ''}`;
+}
+
+const draw = {
+  lobby,
+  veil(d) {
+    screen('veil', `<div class="bleed">${veilScene(d.count)}</div><div class="veil"><h1>You do not know who you are</h1>
+      <p>Together you will write the rules of a society. Each of you already has a place in it, dealt at random, and nobody can see theirs. You will find out only after the rules are agreed.</p>
+      <ul class="unknowns">${d.unknowns.map(u => `<li>${esc(u)}?</li>`).join('')}</ul>
+      <p>So do not argue as yourself. Choose rules you could accept whoever you turn out to be.</p></div>`);
+    put('tally', `${d.answered} of ${d.count} have accepted that they do not know who they are.`);
+    put('controls', btn('next', 'Read the first rule'));
+  },
+  debate(d) {
+    const r = d.rule, voting = d.phase === 'vote', last = r.history[r.history.length - 1];
+    screen('debate' + d.step, `<div class="debate"><div><small>${d.round > 1 ? `Reopened by ${r.reopened} player${r.reopened === 1 ? '' : 's'}. Last time it was ${last.yes > last.no ? 'adopted' : 'rejected'}, ${last.yes} to ${last.no}.` : `Rule ${r.n} of ${r.of}`}</small>
+      <h1>${esc(r.title)}</h1><p class="text">${esc(r.text)}</p>
+      ${voting ? '<h2>Vote now on your device</h2>' : `<div class="sides">${r.for ? `<p><b class="yes">One reason for</b>${esc(r.for)}</p><p><b class="no">One reason against</b>${esc(r.against)}</p>` : ''}</div>`}</div>
+      <ul class="said" id="said"></ul></div>`);
+    put('said', d.comments.length ? d.comments.map(c => `<li><span><small><span class="who">${esc(c.name || 'Someone')}</span>${c.stance !== 'thought' ? `, <span class="${c.stance}">${c.stance}</span>` : ''}${c.round < d.round ? ', earlier' : ''}</small><br>${esc(c.text)}</span><button class="x" data-hide="${c.id}" aria-label="Remove comment">×</button></li>`).join('')
+      : '<p class="empty">Talk it over, and type your thoughts on your device. Remember: you do not know who you are.</p>');
+    put('tally', voting ? `${d.answered} of ${d.count} have voted.${d.closing ? ' Closing the vote.' : ''}` : 'You do not know who you are.');
+    put('controls', timerBtns(d) + btn('next', voting ? 'Close the vote' : 'Vote on this rule'));
+  },
+  result(d) {
+    const r = d.rule, h = r.history[r.history.length - 1];
+    const was = r.history.length > 1 ? r.history[r.history.length - 2] : null;
+    screen('result' + d.step, `<div class="big"><h2>${esc(r.title)}</h2><h1 class="${r.adopted ? 'yes' : 'no'}">${r.adopted ? 'Adopted' : 'Rejected'}</h1>${bar(h.yes, h.no)}
+      ${h.yes === h.no && h.yes ? '<p>A tie means the rule is not adopted.</p>' : ''}${was ? `<p>${(was.yes > was.no) === r.adopted ? 'The second look did not change the outcome.' : 'The group changed its mind.'}</p>` : ''}</div>`);
+    put('tally', ''); put('controls', btn('next', r.n < r.of ? 'Next rule' : 'See the whole contract'));
+  },
+  ratify(d) {
+    screen('ratify' + d.step, `<h1>Your social contract</h1><p style="margin-top:.5em">Could you live under these rules, whoever you turn out to be? To confirm the contract, ${PASS[d.pass]} must vote yes${d.pass === 'majority' ? '' : ' (of those voting)'}.</p>${contractHtml(d)}`);
+    put('tally', `${d.answered} of ${d.count} have voted.${d.closing ? ' Closing the vote.' : ''}`);
+    put('controls', timerBtns(d) + btn('next', 'Close the vote'));
+  },
+  ratified(d) {
+    const r = d.ratifications[d.ratifications.length - 1];
+    screen('ratified' + d.step, `<div class="big"><h1 class="${r.ok ? 'yes' : 'no'}">${r.ok ? 'The contract is confirmed' : 'The contract is not confirmed'}</h1>${bar(r.yes, r.no)}
+      <p>${r.ok ? 'There is no going back. It is time to find out who you are.' : `It needed ${r.need || 1} yes vote${r.need > 1 ? 's' : ''}. Next, each of you may choose one rule to vote on again.`}</p></div>`);
+    put('tally', '');
+    put('controls', r.ok ? btn('next', 'Lift the veil') : btn('giveup', 'End without agreement', 1) + btn('next', 'Reopen the rules'));
+  },
+  reopen(d) {
+    screen('reopen' + d.step, `<h1>Which rule deserves a second vote?</h1><p style="margin-top:.5em">Choose one on your device, or leave them all as they are. Rejected rules can come back too.</p>
+      <div class="contract">${d.contract.map(r => `<div><h3>${esc(r.title)}</h3><p class="${r.adopted ? 'yes' : 'no'}">${r.adopted ? 'Adopted' : 'Rejected'}${r.last ? `, ${r.last.yes} to ${r.last.no}` : ''}</p></div>`).join('')}</div>`);
+    put('tally', `${d.answered} of ${d.count} have answered.`);
+    put('controls', timerBtns(d) + btn('next', 'Continue'));
+  },
+  reveal(d) {
+    const c = d.card;
+    if (!c) {
+      screen('lift', `<div class="bleed">${veilScene(d.count)}</div><div class="veil"><h1>The veil lifts</h1><p>${d.agreed ? 'Your contract is final.' : 'You did not agree on a contract, so your last set of rules will stand.'} These positions were dealt before anyone typed a word.</p></div>`);
+    } else {
+      const s = c.said.slice(0, 3);
+      screen('card' + c.pid, `<div class="person"><div><h2>${esc(c.name)}, you are</h2><h1>${esc(c.title)}</h1><p class="story">${esc(c.story)}</p><p>${esc(c.values)}</p>
+        <p style="margin-top:.7em"><b>Age ${c.age}. ${place(c.income)}.</b></p>
+        <h3>Under your final rules</h3>${effectsList(c.effects, 3)}</div>
+        <div><h2>${s.length ? 'Behind the veil, you said' : 'Behind the veil, you typed nothing'}</h2>
+        ${s.map(q => `<div class="quote ${q.clash ? 'clash' : ''}"><q>${esc(q.text)}</q><small>On “${esc(q.rule)}”${q.vote == null ? '' : `, and voted ${q.vote ? 'for' : 'against'} it`}.${q.value ? ` In this position, the rule would ${q.value > 0 ? 'help' : 'hurt'} you.` : ''}</small></div>`).join('')}
+        ${c.against ? `<p style="margin-top:1em">${esc(c.name)} voted against this position's interests on ${c.against} rule${c.against === 1 ? '' : 's'}.</p>` : ''}</div></div>`);
+    }
+    put('tally', d.shown ? `${d.shown} of ${d.of}` : '');
+    put('controls', (d.shown < d.of ? btn('revealall', 'Skip to the whole society', 1) : '') + btn('next', d.shown < d.of ? (d.shown ? 'Next person' : 'Reveal the first person') : 'See the whole society'));
+  },
+  finale(d) {
+    screen('finale', `<h1>Knowing who you are, would you still sign?</h1><div id="still"></div><ul class="ladder" id="ladder"></ul>
+      <h2>Talk about it</h2><div class="ask"><p id="worst"></p><p>Which rule did you support that you now regret?</p><p>Did you really argue as if you could be anyone?</p><p>Is a rule fairer because it was chosen without knowing who gains?</p></div>`);
+    put('still', bar(d.still.yes, d.still.no).replace('Nobody voted.', 'Answer on your device.'));
+    put('ladder', d.society.map(p => `<li><b>${esc(p.name)}</b><span>${esc(p.title)}</span><span><div class="track"><i style="width:${p.income}%"></i></div><small>${place(p.income)}</small></span><b class="${p.still == null ? '' : p.still ? 'yes' : 'no'}">${p.still == null ? '' : p.still ? 'Would sign' : 'Would not'}</b></li>`).join(''));
+    const w = d.society.reduce((a, b) => b.total < a.total ? b : a, d.society[0]);
+    put('worst', w ? `By the game's reckoning, these rules treat ${esc(w.name)} worst (${esc(w.title.toLowerCase())}). Could you defend them to ${esc(w.name)}?` : '');
+    put('tally', `${d.answered} of ${d.count} have answered.`);
+    put('controls', btn('again', 'Play again with the same group'));
+  },
+};
+draw.discuss = draw.vote = draw.debate;
+
+function render(d) {
+  S = d;
+  setClock(d);
+  put('top', d.phase === 'lobby' ? 'Original Position' : `Join code <b>${d.room}</b>`);
+  document.body.classList.toggle('lifted', d.phase === 'reveal' || d.phase === 'finale');
+  draw[d.phase](d);
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  const { act: a, kick, hide, uncustom } = b.dataset;
+  if (a === 'start') act('start', { config: { rules: picked(), custom, discuss: +$('discuss').value, vote: +$('vote').value, ratify: +$('ratify').value, pass: $('pass').value, names: $('named').value === '1' } });
+  else if (a) act(a);
+  else if (kick) act('kick', { pid: kick });
+  else if (hide) act('hide', { id: hide });
+  else if (uncustom) { custom.splice(+uncustom, 1); customs(); footer(); }
+});
+{
+  let g = null;
+  try { g = JSON.parse(store.get('op-host')); } catch {}
+  // The code stays in the address, so reloading this screen returns to the same game.
+  if (g && location.hash.slice(1) === g.room) begin(g); else welcome();
+}
+</script>
+</body>
+</html>
